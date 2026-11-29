@@ -144,7 +144,7 @@ namespace Utils::NX {
         return users;
     }
 
-    std::vector<::NX::Title *> getTitleObjects(std::vector<::NX::User *> u) {
+    std::vector<::NX::Title *> getTitleObjects(std::vector<::NX::User *> u, std::vector<TitleID> extraIDs) {
         Result rc = 0;
         // Get ALL played titles for ALL users
         // (this doesn't include installed games that haven't been played)
@@ -176,11 +176,22 @@ namespace Utils::NX {
                             }
                         }
                     }
+                } else {
+                    // Stop on failure, otherwise playedTotal is unchanged and this loops forever
+                    break;
                 }
             }
 
             // Free memory allocated to array
             delete[] userPlayEvents ;
+        }
+
+        // Add titles which aren't linked to any user (e.g. sphaira forwarders launched
+        // without profile selection) as pdm's per-user query doesn't return them
+        for (TitleID extraID : extraIDs) {
+            if (extraID != 0 && std::find(playedIDs.begin(), playedIDs.end(), extraID) == playedIDs.end()) {
+                playedIDs.emplace_back(extraID);
+            }
         }
 
         // Get IDs of all installed titles

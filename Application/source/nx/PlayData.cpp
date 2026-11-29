@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include "nlohmann/json.hpp"
@@ -9,8 +11,14 @@
 // Maximum number of entries to process in one iteration
 #define MAX_PROCESS_ENTRIES 32768
 
+// Returns true if the given ID is in the application range (ie. not a system
+// program/applet), used to ensure only applications are counted as userless sessions
+static bool isApplicationID(TitleID id) {
+    return (id >= 0x0100000000010000ULL);
+}
+
 namespace NX {
-    std::vector<PD_Session> PlayData::getPDSessions(TitleID titleID, AccountUid userID, u64 start_ts, u64 end_ts) {
+    std::vector<PD_Session> PlayData::getPDSessions(TitleID titleID, AccountUid userID, u64 start_ts, u64 end_ts, bool userlessOnly) {
         // Break each "session" apart and keep if matching titleID and userID
         std::vector<PD_Session> sessions;
         size_t a = 0;
@@ -24,6 +32,15 @@ namespace NX {
                     titleID_c = true;
                 }
                 bool userID_c = false;
+                // Set if any account event is present in this session. Sessions without any
+                // account events were launched without selecting a user (e.g. sphaira forwarders
+                // or other titles with StartupUserAccount = None). Pdm can't attribute these to
+                // anyone, so they're counted for every user.
+                bool account_seen = false;
+                auto user_c = [&]() -> bool {
+                    bool userless = (!account_seen && isApplicationID(this->events[s]->titleID));
+                    return (userlessOnly ? userless : (userID_c || userless));
+                };
 
                 a++;
                 bool end = false;
@@ -43,6 +60,7 @@ namespace NX {
                         // Check userID whenever account event encountered
                         case Account_Active:
                         case Account_Inactive:
+                            account_seen = true;
                             if (this->events[a]->userID == userID) {
                                 userID_c = true;
                             }
@@ -50,7 +68,7 @@ namespace NX {
 
                         // Exit indicates end of session
                         case Applet_Exit:
-                            if (time_c && titleID_c && userID_c) {
+                            if (time_c && titleID_c && user_c()) {
                                 struct PD_Session st;
                                 st.index = s;
                                 st.num = a - s + 1;
@@ -61,7 +79,7 @@ namespace NX {
 
                         // Encountering another launch also indicates end of session (due to crash)
                         case Applet_Launch:
-                            if (time_c && titleID_c && userID_c) {
+                            if (time_c && titleID_c && user_c()) {
                                 struct PD_Session st;
                                 st.index = s;
                                 st.num = a - s;
@@ -218,8 +236,10 @@ namespace NX {
                         }
                         break;
                     case PdmPlayEventType_Applet:
-                        // Ignore this event based on log policy
-                        if (pEvents[i].event_data.applet.log_policy != PdmPlayLogPolicy_All) {
+                        // Ignore this event based on log policy (Unknown3 is also accepted by
+                        // pdm's own queries on [10.0.0+] when requested, so include it too)
+                        if (pEvents[i].event_data.applet.log_policy != PdmPlayLogPolicy_All &&
+                            pEvents[i].event_data.applet.log_policy != PdmPlayLogPolicy_Unknown3) {
                             continue;
                         }
 
@@ -526,10 +546,40 @@ namespace NX {
         return s;
     }
 
+    std::vector<TitleID> PlayData::getPlayedTitleIDs(const std::vector<AccountUid> & userIDs) {
+        // Collect every application which has a session in the play log, either for one
+        // of the given users or launched without a user. This doesn't depend on pdm's
+        // per-user AccountPlayEvent log, which doesn't contain forwarders (they never open
+        // the selected user, so no account events are logged for them).
+        std::vector<TitleID> ids;
+        auto collect = [this, &ids](const std::vector<PD_Session> & sessions) {
+            for (const PD_Session & session : sessions) {
+                TitleID id = this->events[session.index]->titleID;
+                if (isApplicationID(id) && std::find(ids.begin(), ids.end(), id) == ids.end()) {
+                    ids.emplace_back(id);
+                }
+            }
+        };
+
+        AccountUid none = {0};
+        collect(this->getPDSessions(0, none, std::numeric_limits<u64>::min(), std::numeric_limits<u64>::max(), true));
+        for (const AccountUid & uid : userIDs) {
+            collect(this->getPDSessions(0, uid, std::numeric_limits<u64>::min(), std::numeric_limits<u64>::max()));
+        }
+        return ids;
+    }
+
     PlayStatistics * PlayData::getStatisticsForUser(TitleID titleID, AccountUid userID) {
         PdmPlayStatistics tmp;
-        pdmqryQueryPlayStatisticsByApplicationIdAndUserAccountId(titleID, userID, false, &tmp);
+        std::memset(&tmp, 0, sizeof(tmp));
+        if (R_FAILED(pdmqryQueryPlayStatisticsByApplicationIdAndUserAccountId(titleID, userID, true, &tmp))) {
+            std::memset(&tmp, 0, sizeof(tmp));
+        }
+
         PlayStatistics * stats = new PlayStatistics;
+        stats->titleID = titleID;
+        stats->firstPlayed = 0;
+        stats->lastPlayed = 0;
         if (tmp.first_timestamp_user != 0 && tmp.last_timestamp_user != 0) {
             stats->firstPlayed = tmp.first_timestamp_user;
             stats->lastPlayed = tmp.last_timestamp_user;
@@ -543,6 +593,28 @@ namespace NX {
 
         stats->playtime = tmp.playtime / 1000 / 1000 / 1000; //the unit of playtime in PdmPlayStatistics is ns
         stats->launches = tmp.total_launches;
+
+        // Pdm's per-user statistics don't include sessions launched without a user
+        // (e.g. sphaira forwarders), so merge in those sessions from the play log
+        std::vector<PD_Session> userless = this->getPDSessions(titleID, userID, std::numeric_limits<u64>::min(), std::numeric_limits<u64>::max(), true);
+        if (!userless.empty()) {
+            for (const PD_Session & session : userless) {
+                u64 first = this->events[session.index]->clockTimestamp;
+                u64 last = this->events[session.index + session.num - 1]->clockTimestamp;
+                if (stats->firstPlayed == 0 || first < stats->firstPlayed) {
+                    stats->firstPlayed = first;
+                }
+                if (last > stats->lastPlayed) {
+                    stats->lastPlayed = last;
+                }
+            }
+
+            RecentPlayStatistics * rps = this->countPlaytime(userless, std::numeric_limits<u64>::min(), std::numeric_limits<u64>::max());
+            stats->playtime += rps->playtime;
+            stats->launches += rps->launches;
+            delete rps;
+        }
+
         return stats;
     }
 

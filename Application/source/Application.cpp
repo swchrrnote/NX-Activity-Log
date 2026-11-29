@@ -125,7 +125,13 @@ namespace Main {
         app->playdata_->initPlayEvents();
 
         // Populate titles vector
-        app->titles = Utils::NX::getTitleObjects(app->users);
+        // Also include every title found in the play log, as titles such as sphaira
+        // forwarders are missing from pdm's per-user AccountPlayEvent log
+        std::vector<AccountUid> userIDs;
+        for (NX::User * user : app->users) {
+            userIDs.emplace_back(user->ID());
+        }
+        app->titles = Utils::NX::getTitleObjects(app->users, app->playdata_->getPlayedTitleIDs(userIDs));
         app->playdata_->setCurrentProgress(app->playdata_->getCurrentProgress() + 1);
         progress = (float)app->playdata_->getCurrentProgress() / max;
         app->scloadingScreen->setProgress(progress);

@@ -24,7 +24,8 @@ namespace Utils::NX {
     std::vector<::NX::User *> getUserObjects();
 
     // Returns vector containing ALL played titles
-    std::vector<::NX::Title *> getTitleObjects(std::vector<::NX::User *>);
+    // extraIDs: additional played title IDs not linked to a user (e.g. sphaira forwarders)
+    std::vector<::NX::Title *> getTitleObjects(std::vector<::NX::User *>, std::vector<TitleID> extraIDs = {});
 
     void startServices();
     void stopServices();

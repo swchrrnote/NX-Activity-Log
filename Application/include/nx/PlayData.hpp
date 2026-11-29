@@ -106,7 +106,9 @@ namespace NX {
 
             // Return vector of PD_Sessions for given title/user IDs + time range
             // Give a titleID of zero to include all titles
-            std::vector<PD_Session> getPDSessions(TitleID, AccountUid, u64, u64);
+            // Sessions without any account events (launched without a user) match every user.
+            // If userlessOnly is true, only sessions without any account events are returned.
+            std::vector<PD_Session> getPDSessions(TitleID, AccountUid, u64, u64, bool userlessOnly = false);
 
             // Counts playtime and launches for the given sessions
             // TitleID in returned struct is zero
@@ -135,6 +137,11 @@ namespace NX {
 
             // Merges the data within the two passed vectors by only keeping unique PlayEvents
             void initPlayEvents();
+
+            // Returns IDs of all applications with a session in the play log for any of the
+            // given users, or launched without a user (e.g. sphaira forwarders). Forwarders
+            // don't appear in pdm's per-user AccountPlayEvent log so must be found this way.
+            std::vector<TitleID> getPlayedTitleIDs(const std::vector<AccountUid> &);
 
             // Returns title objects that are not present in the given vector
             std::vector<Title *> getMissingTitles(std::vector<Title *>);
